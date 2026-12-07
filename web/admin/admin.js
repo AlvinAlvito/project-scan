@@ -118,10 +118,20 @@ async function kompetisi(arg) {
   page.querySelectorAll(".kcard").forEach(c => c.onclick = () => { location.hash = `#/kompetisi/${c.dataset.id}`; });
 }
 
-function editKompetisi(k) {
+// <option> kompetisi lain yang punya bidang, untuk pilihan "salin bidang dari"
+function sumberBidangOptions(list, kecuali) {
+  return list.filter(x => x.id !== kecuali && x.bidang.length)
+    .map(x => `<option value="${x.id}">${esc(x.nama)} (${x.bidang.length} bidang)</option>`).join("");
+}
+
+async function editKompetisi(k) {
+  const sumber = k ? "" : sumberBidangOptions(await kompetisiList(true));
   return modal({
     title: k ? "Ubah kompetisi" : "Kompetisi baru",
     html: field("Nama kompetisi", "nama", k?.nama, 'required placeholder="FSN 2026 Provinsi"') +
+      (sumber ? `<label class="field"><span>Salin bidang dari (opsional)</span><select class="input" name="salin">
+        <option value="">Tidak, isi bidang sendiri</option>${sumber}</select>
+        <span class="hint">Semua bidang kompetisi itu (kode naskah, nama, jumlah soal) ikut dibuat di kompetisi baru.</span></label>` : "") +
       field("Tanggal pelaksanaan", "tanggal", /^\d{4}-\d{2}-\d{2}$/.test(k?.tanggal || "") ? k.tanggal : "", 'type="date"') +
       (k?.tanggal && !/^\d{4}-\d{2}-\d{2}$/.test(k.tanggal) ? `<p class="hint">Tanggal lama: "${esc(k.tanggal)}". Pilih ulang tanggalnya.</p>` : "") +
       `<label class="field"><span>Status</span><select class="input" name="status">
@@ -130,10 +140,11 @@ function editKompetisi(k) {
     onSubmit: async f => {
       const body = { nama: f.nama.value.trim(), tanggal: f.tanggal.value || (k?.tanggal ?? ""), status: f.status.value };
       if (!body.nama) { toast("Nama kompetisi wajib diisi.", true); return false; }
+      if (f.salin?.value) body.salin_bidang_dari = +f.salin.value;
       const r = await api(k ? `/api/admin/kompetisi/${k.id}` : "/api/admin/kompetisi", { method: k ? "PUT" : "POST", body });
       kompetisiCache = null;
-      toast("Kompetisi tersimpan.");
-      if (!k) location.hash = `#/kompetisi/${r.id}`; else route();
+      toast(r.bidang_disalin ? `Kompetisi tersimpan dengan ${r.bidang_disalin} bidang.` : "Kompetisi tersimpan.");
+      if (!k) { if (r.bidang_disalin) detailTab = "bidang"; location.hash = `#/kompetisi/${r.id}`; } else route();
     },
   });
 }
@@ -191,7 +202,8 @@ function renderLokasi(k, el) {
 
 function renderBidang(k, el) {
   el.innerHTML = `<div class="toolbar" style="justify-content:space-between"><p class="muted small" style="margin:0">Kunci jawaban tidak disimpan di server; kunci tetap diisi di aplikasi desktop.</p>
-      <button class="btn primary" id="b-add">${icon("plus")}Tambah bidang</button></div>
+      <div class="toolbar"><button class="btn" id="b-salin">${icon("download")}Salin dari kompetisi lain</button>
+      <button class="btn primary" id="b-add">${icon("plus")}Tambah bidang</button></div></div>
     ${k.bidang.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Kode naskah</th><th>Bidang</th><th class="num">Jumlah soal</th><th></th></tr></thead><tbody>
       ${k.bidang.map(b => `<tr><td class="mono"><b>${esc(b.kode_naskah)}</b></td><td>${esc(b.nama)}</td><td class="num">${b.jumlah_soal}</td>
         <td class="actions"><button class="btn ghost icon-only" data-e="${b.id}" aria-label="Ubah">${icon("pencil")}</button>
@@ -230,6 +242,22 @@ function renderBidang(k, el) {
   });
   };
   $("#b-add").onclick = () => edit();
+  $("#b-salin").onclick = async () => {
+    const sumber = sumberBidangOptions(await kompetisiList(true), k.id);
+    if (!sumber) { toast("Belum ada kompetisi lain yang punya bidang.", true); return; }
+    modal({
+      title: "Salin bidang dari kompetisi lain",
+      html: `<label class="field"><span>Kompetisi sumber</span><select class="input" name="dari">${sumber}</select></label>
+        <p class="hint">Semua bidangnya ditambahkan ke ${esc(k.nama)}. Kode naskah yang sudah ada di sini dilewati, jadi bidang yang ada tidak berubah.</p>`,
+      submitText: "Salin bidang",
+      onSubmit: async f => {
+        const r = await api(`/api/admin/kompetisi/${k.id}/salin-bidang`, { method: "POST", body: { dari: +f.dari.value } });
+        kompetisiCache = null;
+        toast(`${r.disalin} bidang disalin.` + (r.dilewati.length ? ` ${r.dilewati.length} dilewati karena kodenya sudah ada (${r.dilewati.join(", ")}).` : ""));
+        kompetisiDetail(k.id);
+      },
+    });
+  };
   el.querySelectorAll("[data-e]").forEach(x => x.onclick = () => edit(k.bidang.find(b => b.id === +x.dataset.e)));
   el.querySelectorAll("[data-d]").forEach(x => x.onclick = async () => {
     const b = k.bidang.find(y => y.id === +x.dataset.d);

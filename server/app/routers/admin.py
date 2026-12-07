@@ -45,6 +45,25 @@ class KompetisiIn(BaseModel):
     nama: str = Field(min_length=1, max_length=160)
     tanggal: str = ""
     status: str = "aktif"
+    salin_bidang_dari: int | None = None     # hanya saat membuat: salin semua bidang kompetisi ini
+
+
+def _salin_bidang(db, tujuan: M.Kompetisi, dari_id: int):
+    """Salin semua bidang kompetisi dari_id ke tujuan. Kode naskah yang sudah ada di tujuan dilewati.
+    Belum di-commit. Hasil: (jumlah disalin, [kode yang dilewati])."""
+    if dari_id == tujuan.id:
+        raise HTTPException(400, "Pilih kompetisi lain sebagai sumber bidang.")
+    sumber = _get(db, M.Kompetisi, dari_id, "Kompetisi sumber")
+    ada = {b.kode_naskah for b in tujuan.bidang}
+    disalin, dilewati = 0, []
+    for b in sorted(sumber.bidang, key=lambda x: x.kode_naskah):
+        if b.kode_naskah in ada:
+            dilewati.append(b.kode_naskah)
+            continue
+        tujuan.bidang.append(M.Bidang(kode_naskah=b.kode_naskah, nama=b.nama, jumlah_soal=b.jumlah_soal))
+        ada.add(b.kode_naskah)
+        disalin += 1
+    return disalin, dilewati
 
 
 @router.get("/kompetisi")
@@ -64,8 +83,25 @@ def list_kompetisi(db: Session = Depends(get_db)):
 def create_kompetisi(body: KompetisiIn, db: Session = Depends(get_db)):
     k = M.Kompetisi(nama=body.nama.strip(), tanggal=body.tanggal.strip(), status=body.status)
     db.add(k)
+    disalin = 0
+    if body.salin_bidang_dari:
+        db.flush()
+        disalin, _ = _salin_bidang(db, k, body.salin_bidang_dari)
     db.commit()
-    return kompetisi_out(k, detail=True)
+    return {**kompetisi_out(k, detail=True), "bidang_disalin": disalin}
+
+
+class SalinBidangIn(BaseModel):
+    dari: int
+
+
+@router.post("/kompetisi/{kid}/salin-bidang")
+def salin_bidang(kid: int, body: SalinBidangIn, db: Session = Depends(get_db)):
+    """Salin semua bidang kompetisi lain ke kompetisi ini (kode naskah yang sudah ada dilewati)."""
+    k = _get(db, M.Kompetisi, kid, "Kompetisi")
+    disalin, dilewati = _salin_bidang(db, k, body.dari)
+    _commit(db, "Bidang gagal disalin: ada kode naskah yang bentrok. Muat ulang halaman lalu coba lagi.")
+    return {"disalin": disalin, "dilewati": dilewati}
 
 
 @router.get("/kompetisi/{kid}")
