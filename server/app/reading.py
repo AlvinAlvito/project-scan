@@ -4,6 +4,7 @@ Selain hasil baca, modul ini menghitung:
 - kualitas_server: cek ulang kualitas foto resolusi penuh (kecerahan, ketajaman, silau),
 - keyakinan: seberapa yakin hasil baca (0-100), dari jumlah isian ragu dan catatan pelurusan.
 """
+import re
 import shutil
 import sys
 import threading
@@ -62,19 +63,40 @@ def sharpness_baku(cek_path):
 INFO_NOTES = ("pola blok lemah", "pola blok sulit dikenali")
 
 
-def serious_notes(rec):
-    """Catatan pelurusan yang bisa berarti jawaban bergeser baris."""
-    return [i["text"] for i in rec.get("baca", {}).get("issues", [])
-            if i.get("key") == "foto" and not any(k in i["text"] for k in INFO_NOTES)]
+# Blok yang catatan pelurusannya tidak membuat foto ditolak (sama dengan service.saring_catatan di desktop):
+# nama & tanggal ujian dicek langsung oleh admin daerah di HP (keputusan panitia).
+BLOK_TANPA_TOLAK = ("nama", "tanggal")
 
 
-def photo_problem(rec, kualitas):
+def _blok_jawaban_mulai(text):
+    """Nomor soal pertama bila catatan berbentuk 'jawaban A-B: ...', selain itu 0."""
+    m = re.match(r"jawaban (\d+)-\d+:", text)
+    return int(m.group(1)) if m else 0
+
+
+def serious_notes(rec, jumlah_soal=None):
+    """Catatan pelurusan yang bisa berarti jawaban/nomor/kode bergeser baris. Tidak termasuk catatan
+    informatif, blok nama & tanggal, dan blok jawaban yang seluruhnya setelah soal terakhir (tidak dinilai)."""
+    out = []
+    for i in rec.get("baca", {}).get("issues", []):
+        text = i.get("text", "")
+        if i.get("key") != "foto" or any(k in text for k in INFO_NOTES):
+            continue
+        if text.split(":", 1)[0].strip() in BLOK_TANPA_TOLAK:
+            continue
+        if jumlah_soal and _blok_jawaban_mulai(text) > jumlah_soal:
+            continue
+        out.append(text)
+    return out
+
+
+def photo_problem(rec, kualitas, jumlah_soal=None):
     """Pesan penolakan bila foto terlalu buruk untuk dibaca dengan yakin, selain itu None.
     Foto ditolak (admin daerah diminta foto ulang) daripada diterima dengan hasil baca meragukan."""
     if rec.get("error"):
         return None
     tajam = kualitas.get("tajam_baku")
-    catatan = serious_notes(rec)
+    catatan = serious_notes(rec, jumlah_soal)
     if tajam is not None and tajam < MIN_SHARPNESS:
         return ("Foto buram, tulisan dan bulatan tidak tajam. Foto ulang: tahan HP tetap diam, "
                 "ketuk layar untuk fokus, dan pastikan cahaya cukup.")

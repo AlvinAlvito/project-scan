@@ -98,12 +98,19 @@ async function startCamera() {
   }
   video.srcObject = state.stream;
   await video.play().catch(() => {});
-  clearInterval(state.timer);
-  state.timer = setInterval(tick, 140);
+  clearTimeout(state.timer);
+  loop();
+}
+
+// Analisis berikutnya dijadwalkan SETELAH yang sebelumnya selesai, supaya tidak menumpuk di HP yang lambat
+// mengolah video 4K (iPhone): skor tetap mengikuti gambar terbaru.
+function loop() {
+  try { tick(); } catch (e) { console.error(e); }
+  state.timer = setTimeout(loop, 140);
 }
 
 function stopCamera() {
-  clearInterval(state.timer);
+  clearTimeout(state.timer);
   state.timer = null;
   if (state.stream) { state.stream.getTracks().forEach(t => t.stop()); state.stream = null; state.track = null; }
   video.srcObject = null;
@@ -112,9 +119,18 @@ function camMessage(html) { const m = $("#cam-msg"); m.innerHTML = `<div>${html}
 
 function tick() {
   if (state.busy || !video.videoWidth) return;
+  // HP miring (landscape): bingkai berbentuk LJK tegak tidak bisa pas, jadi minta HP diputar dulu
+  const miring = innerWidth > innerHeight * 1.1;
+  if (miring !== !!state.miring) {
+    state.miring = miring;
+    $("#cam-rotate").hidden = !miring;
+    state.readySince = 0; state.smooth = 0;
+  }
+  if (miring) { $("#b-shutter").disabled = true; return; }
+  const L = frameLayout();
+  placeVideo(L);
   const img = grab(video, work);
   if (!img) return;
-  const L = frameLayout();
   const r = fitFrame(measureSharpness(video, analyze(img, state.prev), "live"), L.analysis, video.videoWidth / ANALYSIS_WIDTH);
   state.prev = r;
   state.smooth = state.smooth ? Math.round(state.smooth * 0.55 + r.score * 0.45) : r.score;
@@ -193,6 +209,31 @@ function frameLayout() {
   return { cw, ch, s, ox, oy, fx, fy, fw, fh, video: v,
            analysis: { x0: v.x0 * a, y0: v.y0 * a, x1: v.x1 * a, y1: v.y1 * a } };
 }
+
+/** Taruh video persis di kotak yang dipakai perhitungan bingkai (bukan diserahkan ke object-fit browser).
+ *  Safari iPhone kadang menggambar video dengan ukuran lama (mis. setelah HP diputar) sehingga isi bingkai
+ *  hitam; dengan ukuran eksplisit, gambar selalu tepat di belakang bingkai. */
+function placeVideo(L) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const k = `${Math.round(L.ox)},${Math.round(L.oy)},${Math.round(vw * L.s)},${Math.round(vh * L.s)}`;
+  if (state.placed === k) return;
+  state.placed = k;
+  Object.assign(video.style, { inset: "auto", left: L.ox + "px", top: L.oy + "px",
+    width: vw * L.s + "px", height: vh * L.s + "px", objectFit: "fill" });
+}
+
+// Setelah HP diputar, Safari iPhone bisa terus menampilkan video dengan ukuran lama: sambung ulang videonya.
+let rotTimer = 0;
+matchMedia("(orientation: portrait)").addEventListener?.("change", () => {
+  clearTimeout(rotTimer);
+  rotTimer = setTimeout(() => {
+    if (state.view !== "kamera" || !state.stream) return;
+    state.placed = "";
+    video.srcObject = null;
+    video.srcObject = state.stream;
+    video.play().catch(() => {});
+  }, 350);
+});
 
 $("#b-shutter").onclick = () => takePhoto(state.prev);
 $("#b-cam-back").onclick = () => show("pilih");
@@ -327,10 +368,21 @@ function renderHasil(mode = "") {
   const hb = lb.hasil_baca || {};
   const ragu = (hb.issues || []).length;
   const notTerdaftar = (lb.catatan || []).some(c => c.includes("tidak ada di daftar peserta"));
-  const cls = lb.catatan.length ? "warn" : "ok";
-  let html = head(cls, lb.catatan.length ? "alert" : "check", "Periksa hasil baca",
+  // nomor/kode yang tidak terbaca lengkap (bulatan tidak dihitamkan) wajib diketik dulu; server juga menolaknya
+  const kurang = [["nomor peserta", lb.nomor], ["kode naskah", lb.kode]].filter(([, v]) => !/^\d+$/.test(v || "")).map(([n]) => n);
+  // peserta ini sudah punya lembar terkonfirmasi di bidang yang sama: jangan sampai masuk dua kali
+  const dobel = !kurang.length && !lb.konfirmasi?.aksi && (lb.catatan || []).some(c => c.includes("sudah masuk untuk bidang ini"));
+  const cls = lb.catatan.length || kurang.length ? "warn" : "ok";
+  let html = head(cls, cls === "warn" ? "alert" : "check",
+    kurang.length ? "Lengkapi data peserta" : dobel ? "Peserta ini sudah masuk" : "Periksa hasil baca",
     `Lembar #${lb.id} · ${esc(lb.bidang?.nama || "")} · ${statusBadge(lb)}`);
+  if (dobel && !locked) html += `<div class="alert err">${icon("alert")}<div><b>Nomor ${esc(lb.nomor)} sudah pernah dikirim untuk bidang ini.</b>
+    Kalau LJK ini memang sudah difoto, hapus lembar ini supaya datanya tidak dobel. Kalau nomornya salah baca, perbaiki nomornya.</div></div>`;
+  if (kurang.length && !locked) html += `<div class="alert err">${icon("alert")}<div><b>${esc(kurang.join(" dan ").replace(/^./, c => c.toUpperCase()))} belum terbaca lengkap.</b>
+    Biasanya peserta hanya menulis angka di kotak tanpa menghitamkan bulatannya. Ketik angkanya sesuai tulisan di kotak LJK.</div></div>`;
   if (lb.urls.kotak_nama) html += `<img class="crop" src="${fileUrl(lb.urls.kotak_nama)}" alt="Tulisan nama di LJK">`;
+  if (kurang.length) html += ["kotak_nomor", "kotak_kode"].filter(k => lb.urls[k])
+    .map(k => `<img class="crop" src="${fileUrl(lb.urls[k])}" alt="Tulisan ${k === "kotak_nomor" ? "nomor peserta" : "kode naskah"} di LJK">`).join("");
   html += `<div class="card pad"><dl class="kv">
       <dt>Nama</dt><dd class="big">${esc(lb.nama || "—")}</dd>
       <dt>Nomor</dt><dd class="big mono">${esc(lb.nomor || "—")}</dd>
@@ -359,7 +411,19 @@ function renderHasil(mode = "") {
       <label class="field"><span>Nomor peserta</span><input class="input" name="nomor" value="${esc(lb.nomor)}" inputmode="numeric" required></label>
       <label class="field"><span>Nama</span><input class="input" name="nama" value="${esc(lb.nama)}" autocapitalize="characters" required></label>
       <label class="field"><span>Sekolah</span><input class="input" name="sekolah"></label>
+      <label class="field"><span>Kode naskah</span><input class="input" name="kode" value="${esc(lb.kode)}" inputmode="numeric" required></label>
       <div class="row"><button type="button" class="btn ghost" id="h-cancel">Batal</button><button class="btn primary grow">Ajukan peserta baru</button></div></form>`;
+  } else if (dobel) {
+    html += `<div class="actions">
+      <button class="btn primary big" id="h-del">${icon("trash")}Hapus, sudah pernah masuk</button>
+      <button class="btn" id="h-fix">${icon("pencil")}Nomornya salah, perbaiki</button>
+      ${state.lembarFromHistory ? back : ""}</div>`;
+  } else if (kurang.length) {
+    html += `<div class="actions">
+      <button class="btn primary big" id="h-fix">${icon("pencil")}Lengkapi data</button>
+      <div class="row"><button class="btn" id="h-new">${icon("userPlus")}Peserta baru</button>
+      <button class="btn danger" id="h-del">${icon("trash")}Hapus & foto ulang</button></div>
+      ${state.lembarFromHistory ? back : ""}</div>`;
   } else {
     html += `<div class="actions">
       <button class="btn primary big" id="h-ok">${icon("check")}Benar, lanjut scan</button>
@@ -382,10 +446,16 @@ function renderHasil(mode = "") {
   const f = $("#h-form");
   if (f) f.onsubmit = e => {
     e.preventDefault();
-    if (mode === "perbaiki") konfirmasi({ aksi: "perbaiki", koreksi: { nama: f.nama.value, nomor: f.nomor.value, kode: f.kode.value }, catatan: f.catatan.value }, true);
+    if (mode === "perbaiki") {
+      const bad = [["Nomor peserta", f.nomor], ["Kode naskah", f.kode]].find(([, i]) => !/^\d+$/.test(i.value.trim()));
+      if (bad) { toast(`${bad[0]} harus berisi angka lengkap, tanpa _ atau ?.`, true); bad[1].focus(); return; }
+      konfirmasi({ aksi: "perbaiki", koreksi: { nama: f.nama.value, nomor: f.nomor.value, kode: f.kode.value }, catatan: f.catatan.value }, true);
+    }
     else {
       if (!f.nomor.value.trim() || !f.nama.value.trim()) { toast("Isi nomor dan nama peserta.", true); return; }
-      konfirmasi({ aksi: "peserta_baru", peserta_baru: { nomor: f.nomor.value, nama: f.nama.value, sekolah: f.sekolah.value } }, true);
+      const bad = [["Nomor peserta", f.nomor], ["Kode naskah", f.kode]].find(([, i]) => !/^\d+$/.test(i.value.trim()));
+      if (bad) { toast(`${bad[0]} harus berisi angka lengkap, tanpa _ atau ?.`, true); bad[1].focus(); return; }
+      konfirmasi({ aksi: "peserta_baru", koreksi: { kode: f.kode.value }, peserta_baru: { nomor: f.nomor.value, nama: f.nama.value, sekolah: f.sekolah.value } }, true);
     }
   };
 }

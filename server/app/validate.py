@@ -21,6 +21,21 @@ def _norm(s):
     return " ".join((s or "").upper().split())
 
 
+def sudah_masuk(db: Session, lembar: M.Lembar, nomor: str) -> M.Lembar | None:
+    """Lembar lain di kompetisi & bidang yang sama, sudah dikonfirmasi admin daerah, dengan nomor peserta
+    berlaku (koreksi admin, kalau tidak ada: hasil baca) sama dengan `nomor`. Lembar yang belum
+    dikonfirmasi (mis. foto yang ditinggal) tidak dihitung."""
+    if not nomor:
+        return None
+    calon = db.scalars(select(M.Lembar).where(
+        M.Lembar.kompetisi_id == lembar.kompetisi_id, M.Lembar.bidang_id == lembar.bidang_id,
+        M.Lembar.id != lembar.id, M.Lembar.status.in_((M.DIKONFIRMASI, M.DITANDAI)),
+        or_(M.Lembar.hasil_baca["nomor"].as_string() == nomor,
+            M.Lembar.konfirmasi[("koreksi", "nomor")].as_string() == nomor))
+        .order_by(M.Lembar.id)).all()
+    return next((x for x in calon if effective(x)["nomor"] == nomor), None)
+
+
 def validate(db: Session, lembar: M.Lembar) -> list[str]:
     """Isi lembar.peserta_id dan kembalikan daftar catatan."""
     if lembar.error:
@@ -47,13 +62,9 @@ def validate(db: Session, lembar: M.Lembar) -> list[str]:
             if p.lokasi_id and p.lokasi_id != lembar.lokasi_id:
                 kota = db.get(M.Lokasi, p.lokasi_id)
                 notes.append(f"Peserta ini terdaftar di lokasi {kota.kota if kota else 'lain'}.")
-        dup = db.scalar(select(M.Lembar.id).where(
-            M.Lembar.kompetisi_id == lembar.kompetisi_id, M.Lembar.bidang_id == lembar.bidang_id,
-            M.Lembar.id != lembar.id, M.Lembar.status != M.GAGAL,
-            or_(M.Lembar.hasil_baca["nomor"].as_string() == v["nomor"],
-                M.Lembar.konfirmasi[("koreksi", "nomor")].as_string() == v["nomor"])))
+        dup = sudah_masuk(db, lembar, v["nomor"])
         if dup:
-            notes.append(f"Nomor peserta {v['nomor']} sudah pernah dikirim untuk bidang ini (lembar #{dup}).")
+            notes.append(f"Nomor peserta {v['nomor']} sudah masuk untuk bidang ini (lembar #{dup.id}).")
     lebih = (lembar.hasil_baca or {}).get("lebih", 0)
     if lebih >= 3:
         notes.append(f"Ada {lebih} isian setelah soal terakhir; pastikan bidang/kode naskah benar.")

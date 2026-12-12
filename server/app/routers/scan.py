@@ -15,7 +15,7 @@ from ..config import DATA_DIR, MAX_UPLOAD_MB
 from ..db import get_db
 from ..security import current_user, lokasi_ids, require_lokasi
 from ..serial import bidang_out, kompetisi_out, lembar_out, lokasi_out
-from ..validate import validate
+from ..validate import sudah_masuk, validate
 
 router = APIRouter(prefix="/api/scan", tags=["admin daerah"])
 
@@ -81,7 +81,7 @@ def upload(lokasi_id: int = Form(...), bidang_id: int = Form(...), skor_kualitas
     foto_path.write_bytes(data)
 
     rec, kualitas, yakin = reading.read_sheet(foto_path, DATA_DIR / "hasil" / f"k{kid}", bidang.jumlah_soal)
-    masalah = reading.photo_problem(rec, kualitas)
+    masalah = reading.photo_problem(rec, kualitas, bidang.jumlah_soal)
     if masalah:                      # foto terbaca tapi terlalu buruk: tolak, minta foto ulang
         rec = {**rec, "error": masalah}
         yakin = 0
@@ -139,6 +139,22 @@ def konfirmasi(lid: int, body: KonfirmasiIn, user: M.User = Depends(current_user
     koreksi = {k: " ".join(v.upper().split()) if k == "nama" else v.strip()
                for k, v in body.koreksi.items() if k in ("nama", "nomor", "kode") and v.strip()
                and v.strip() != hb.get(k, "")}
+    # Nomor peserta & kode naskah wajib lengkap (angka semua) sebelum dikonfirmasi: peserta sering hanya menulis
+    # angka di kotak tanpa menghitamkan bulatan, dan mesin membacanya kosong (_). Admin mengetiknya dari kotak.
+    nomor = body.peserta_baru.nomor.strip() if body.aksi == "peserta_baru" and body.peserta_baru else \
+        koreksi.get("nomor", hb.get("nomor", ""))
+    kode = koreksi.get("kode", hb.get("kode", ""))
+    kurang = [n for n, v in (("nomor peserta", nomor), ("kode naskah", kode)) if not v.isdigit()]
+    if kurang:
+        raise HTTPException(400, f"{' dan '.join(kurang).capitalize()} belum lengkap. Ketik sesuai tulisan di kotak "
+                                 "LJK lewat 'Lengkapi data'.")
+    # satu peserta hanya satu lembar per bidang: cegah data dobel karena LJK yang sama difoto lagi
+    lain = sudah_masuk(db, lb, nomor)
+    if lain is not None:
+        waktu = (lain.dikonfirmasi_at or lain.dibuat).strftime("%d-%m %H:%M")
+        raise HTTPException(409, f"Nomor peserta {nomor} sudah masuk untuk bidang ini (lembar #{lain.id}, {waktu}). "
+                                 "Kalau LJK ini sudah pernah difoto, hapus lembar ini. Kalau nomornya salah baca, "
+                                 "perbaiki nomornya.")
     lb.konfirmasi = {"aksi": body.aksi, "koreksi": koreksi, "catatan": body.catatan.strip(), "oleh": user.nama,
                      "waktu": datetime.now().isoformat(timespec="seconds")}
     lb.peserta_baru, lb.peserta_baru_status = None, None
